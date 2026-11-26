@@ -6,7 +6,11 @@ from typing import Optional, List, Dict, Any
 from pydantic import BaseModel, Field
 
 from app.core.config import GEMINI_API_KEY, GEMINI_MODEL, is_gemini_configured
-from app.services.location_service import resolve_location_input
+from app.services.location_service import (
+    resolve_location_input,
+    resolve_email_location,
+    extract_google_maps_urls,
+)
 
 logger = logging.getLogger("jansakshi.gemini.email_extractor")
 
@@ -113,7 +117,7 @@ def extract_landmark_from_text(body: str, subject: str = "") -> Optional[str]:
 
     return None
 
-def extract_via_heuristics(subject: str, body: str) -> GeminiEmailExtractionResult:
+def extract_via_heuristics(subject: str, body: str, html_body: Optional[str] = None) -> GeminiEmailExtractionResult:
     """
     Deterministic rule-based fallback when Gemini API key is missing, network is down, or rate-limited.
     Never invents coordinates or addresses.
@@ -174,35 +178,28 @@ def extract_via_heuristics(subject: str, body: str) -> GeminiEmailExtractionResu
             referenced_complaint_id=None
         )
 
-    # Search for coordinates: e.g. 17.4375, 78.4482
-    coord_match = re.search(r'(-?\d{1,2}\.\d{3,8})[\s,]+(-?\d{1,3}\.\d{3,8})', combined)
-    latitude = None
-    longitude = None
-    if coord_match:
-        try:
-            lat = float(coord_match.group(1))
-            lng = float(coord_match.group(2))
-            if -90 <= lat <= 90 and -180 <= lng <= 180:
-                latitude = lat
-                longitude = lng
-        except ValueError:
-            pass
-
-    # Search for Google Maps URL
-    gmaps_match = re.search(r'(https?://(?:maps\.app\.goo\.gl|goo\.gl/maps|www\.google\.com/maps|maps\.google\.com)[^\s<>"\']+)', combined)
-    google_maps_url = gmaps_match.group(1) if gmaps_match else None
+    # Search for Google Maps URLs (including HTML anchor tags)
+    maps_urls = extract_google_maps_urls(text=combined, html=html_body)
+    google_maps_url = maps_urls[0] if maps_urls else None
 
     # Search for Plus Code
     plus_code_match = re.search(r'\b([23456789CFGHJMPQRVWX]{4,8}\+[23456789CFGHJMPQRVWX]{2,4}(?:\s+[A-Za-z\s,]+)?)\b', combined)
     plus_code = plus_code_match.group(1).strip() if plus_code_match else None
 
-    # If maps link or plus code found, try resolving coordinates
-    if (latitude is None or longitude is None) and (google_maps_url or plus_code):
-        query = google_maps_url or plus_code
-        success, rlat, rlng, _, _, _ = resolve_location_input(query)
-        if success and rlat is not None and rlng is not None:
-            latitude = rlat
-            longitude = rlng
+    # Centralized Location Resolution (Explicit Coords -> Google Maps URL redirect -> Plus Code)
+    latitude = None
+    longitude = None
+    resolved_loc = resolve_email_location(
+        body_plain=body,
+        body_html=html_body,
+        subject=subject,
+        explicit_url=google_maps_url
+    )
+    if resolved_loc:
+        latitude = resolved_loc.latitude
+        longitude = resolved_loc.longitude
+        if not google_maps_url:
+            google_maps_url = resolved_loc.google_maps_url
 
     missing_info = []
     if latitude is None or longitude is None:
@@ -246,17 +243,18 @@ class GeminiEmailExtractor:
         cls,
         subject: str,
         body: str,
-        sender_email: Optional[str] = None
+        sender_email: Optional[str] = None,
+        html_body: Optional[str] = None
     ) -> GeminiEmailExtractionResult:
         """
-        Extracts structured complaint metadata from subject and body.
+        Extracts structured complaint metadata from subject, body, and optional HTML body.
         Guarantees non-null, validated output.
         """
         import time
         # Circuit-breaker check or unconfigured
         if time.time() < cls._quota_exhausted_until or not is_gemini_configured() or not GEMINI_API_KEY:
             logger.info("Using heuristic email extraction (Gemini standby/quota circuit breaker).")
-            return extract_via_heuristics(subject, body)
+            return extract_via_heuristics(subject, body, html_body=html_body)
 
         prompt = f"""
 Incoming Citizen Email for Analysis:
@@ -317,22 +315,26 @@ Extract structured complaint data according to the system instructions.
                 referenced_complaint_id=data.get("referenced_complaint_id"),
             )
 
-            # Secondary coordinate resolution: check Maps URL from extraction or text
-            maps_url = result.google_maps_url
-            if not maps_url:
-                gmaps_match = re.search(r'(https?://(?:maps\.app\.goo\.gl|goo\.gl/maps|www\.google\.com/maps|maps\.google\.com)[^\s<>"\']+)', f"{subject}\n{body}")
-                if gmaps_match:
-                    maps_url = gmaps_match.group(1)
-                    result.google_maps_url = maps_url
-
-            if (result.latitude is None or result.longitude is None):
-                q = maps_url or result.plus_code
-                if q:
-                    success, lat, lng, _, _, _ = resolve_location_input(q)
-                    if success and lat is not None and lng is not None:
-                        result.latitude = lat
-                        result.longitude = lng
-                        result.missing_information = [m for m in result.missing_information if m != "location_coordinates"]
+            # Centralized coordinate resolution (Handles Google Maps URLs, redirects, HTML anchors, and coordinates)
+            resolved_loc = resolve_email_location(
+                body_plain=body,
+                body_html=html_body,
+                subject=subject,
+                explicit_url=result.google_maps_url
+            )
+            if resolved_loc:
+                if result.latitude is None or result.longitude is None:
+                    result.latitude = resolved_loc.latitude
+                    result.longitude = resolved_loc.longitude
+                    result.missing_information = [m for m in result.missing_information if m != "location_coordinates"]
+                if not result.google_maps_url:
+                    result.google_maps_url = resolved_loc.google_maps_url
+            elif (result.latitude is None or result.longitude is None) and result.plus_code:
+                success, lat, lng, _, _, _ = resolve_location_input(result.plus_code)
+                if success and lat is not None and lng is not None:
+                    result.latitude = lat
+                    result.longitude = lng
+                    result.missing_information = [m for m in result.missing_information if m != "location_coordinates"]
 
             # Location landmark priority: ensure body landmark is prioritized over subject
             body_landmark = extract_landmark_from_text(body, subject)
@@ -352,4 +354,4 @@ Extract structured complaint data according to the system instructions.
                 import time
                 cls._quota_exhausted_until = time.time() + 300.0
             logger.warning(f"Gemini email extraction encountered error or timeout: {e}. Falling back to heuristic extraction.")
-            return extract_via_heuristics(subject, body)
+            return extract_via_heuristics(subject, body, html_body=html_body)

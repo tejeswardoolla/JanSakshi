@@ -168,7 +168,8 @@ class EmailComplaintProcessor:
                 extraction: GeminiEmailExtractionResult = await GeminiEmailExtractor.extract(
                     subject=subject,
                     body=body_plain,
-                    sender_email=sender_email
+                    sender_email=sender_email,
+                    html_body=body_html
                 )
 
                 email_record.is_follow_up = True
@@ -182,7 +183,7 @@ class EmailComplaintProcessor:
                     old_status = target_complaint.status
                     target_complaint.latitude = extraction.latitude
                     target_complaint.longitude = extraction.longitude
-                    target_complaint.location_source = "maps_url" if extraction.google_maps_url else "email_follow_up"
+                    target_complaint.location_source = "google_maps_url" if extraction.google_maps_url else "email_coordinates"
                     target_complaint.google_maps_url = extraction.google_maps_url or f"https://www.google.com/maps?q={extraction.latitude:.6f},{extraction.longitude:.6f}"
                     target_complaint.status = "Received"
                     target_complaint.updated_at = utc_now()
@@ -224,7 +225,8 @@ class EmailComplaintProcessor:
             extraction: GeminiEmailExtractionResult = await GeminiEmailExtractor.extract(
                 subject=subject,
                 body=body_plain,
-                sender_email=sender_email
+                sender_email=sender_email,
+                html_body=body_html
             )
 
             email_record.is_civic_complaint = True
@@ -280,7 +282,12 @@ class EmailComplaintProcessor:
             # 6. UNIFIED COMPLAINT PROCESSING PIPELINE EXECUTION
             # ------------------------------------------------------------------
             has_coords = extraction.latitude is not None and extraction.longitude is not None
-            location_src = "maps_url" if extraction.google_maps_url else ("email_parsed" if has_coords else "email_pending_clarification")
+            if extraction.google_maps_url:
+                location_src = "google_maps_url"
+            elif has_coords:
+                location_src = "email_coordinates"
+            else:
+                location_src = "email_pending_clarification"
 
             normalized_input = NormalizedComplaintInput(
                 category=extraction.category,

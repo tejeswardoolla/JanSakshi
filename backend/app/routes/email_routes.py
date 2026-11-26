@@ -311,7 +311,8 @@ async def confirm_civic_complaint(
     extraction = await GeminiEmailExtractor.extract(
         subject=msg.subject or "",
         body=msg.body_plain or msg.snippet or "",
-        sender_email=msg.sender_email
+        sender_email=msg.sender_email,
+        html_body=msg.body_html
     )
 
     category = payload.category_override if (payload and payload.category_override) else (
@@ -320,7 +321,7 @@ async def confirm_civic_complaint(
     landmark = payload.landmark_override if (payload and payload.landmark_override) else extraction.location_text
 
     has_coords = extraction.latitude is not None and extraction.longitude is not None
-    location_src = "maps_url" if extraction.google_maps_url else ("email_parsed" if has_coords else "email_pending_clarification")
+    location_src = "google_maps_url" if extraction.google_maps_url else ("email_coordinates" if has_coords else "email_pending_clarification")
 
     from app.pipeline.complaint_pipeline import ComplaintProcessingPipeline, NormalizedComplaintInput
     normalized_input = NormalizedComplaintInput(
